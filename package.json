@@ -1,0 +1,36 @@
+{
+  "name": "meraj-apps-store",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "MERAJ APPS STORE - Personal Android Application Marketplace powered by React, TypeScript, Tailwind CSS, and Firebase",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc -b && vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "emulators": "firebase emulators:start"
+  },
+  "dependencies": {
+    "firebase": "^11.6.0",
+    "lucide-react": "^0.511.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "react-router-dom": "^7.5.3"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.1.4",
+    "@testing-library/jest-dom": "^6.6.3",
+    "@testing-library/react": "^16.3.0",
+    "@types/react": "^19.1.2",
+    "@types/react-dom": "^19.1.2",
+    "@vitejs/plugin-react": "^4.4.1",
+    "jsdom": "^26.1.0",
+    "tailwindcss": "^4.1.4",
+    "typescript": "^5.8.3",
+    "vite": "^7.3.8",
+    "vitest": "^3.1.2"
+  }
+}

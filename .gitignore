@@ -1,0 +1,26 @@
+# Dependencies
+node_modules
+.pnpm-store
+
+# Build outputs
+dist
+dist-ssr
+
+# Local environment secrets (NEVER commit real Firebase keys or service accounts)
+.env
+.env.local
+.env.*.local
+serviceAccountKey*.json
+
+# Firebase cache & logs
+.firebase
+firebase-debug.log
+firestore-debug.log
+ui-debug.log
+storage-debug.log
+
+# Editor & OS files
+.DS_Store
+*.local
+.vscode/*
+!.vscode/extensions.json

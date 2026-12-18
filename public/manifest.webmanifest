@@ -1,0 +1,16 @@
+{
+  "name": "MERAJ APPS STORE",
+  "short_name": "MERAJ APPS",
+  "description": "All My Apps, One Place. Official Android app marketplace by Meraj.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#060d1b",
+  "theme_color": "#0a1628",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

@@ -1,0 +1,106 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    // Verified admin: either Firebase Auth custom claim `admin == true`
+    // OR an entry in the locked `admins/{uid}` collection created via Console/Admin SDK.
+    function isAdmin() {
+      return isSignedIn() && (
+        request.auth.token.admin == true ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidHttpsUrl(url) {
+      return url is string
+        && url.size() <= 2000
+        && (
+          url.matches('^https://.+') ||
+          url.matches('^http://(localhost|127\\.0\\.0\\.1):[0-9]+/.+')
+        );
+    }
+
+    function validAppPayload(data) {
+      return data.name is string && data.name.size() >= 2 && data.name.size() <= 100
+        && data.slug is string && data.slug.matches('^[a-z0-9]+(?:-[a-z0-9]+)*$')
+        && data.packageName is string && data.packageName.matches('^[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z][a-zA-Z0-9_]*)+$')
+        && data.shortDescription is string && data.shortDescription.size() >= 5 && data.shortDescription.size() <= 220
+        && data.fullDescription is string && data.fullDescription.size() <= 15000
+        && data.category is string && data.category.size() >= 2 && data.category.size() <= 50
+        && data.version is string && data.version.size() >= 1 && data.version.size() <= 40
+        && data.sizeBytes is int && data.sizeBytes >= 0
+        && data.sizeFormatted is string && data.sizeFormatted.size() <= 40
+        && data.minAndroidVersion is string && data.minAndroidVersion.size() >= 2 && data.minAndroidVersion.size() <= 60
+        && data.whatsNew is string && data.whatsNew.size() <= 5000
+        && data.published is bool
+        && data.featured is bool
+        && data.downloadCount is int && data.downloadCount >= 0
+        && (!data.published || isValidHttpsUrl(data.apkUrl));
+    }
+
+    // Admin registry collection: users can read only their own admin record; never writable from clients.
+    match /admins/{userId} {
+      allow read: if isSignedIn() && request.auth.uid == userId;
+      allow write: if false;
+    }
+
+    // Public apps catalog (never stores private GitHub URLs or secrets).
+    match /apps/{appId} {
+      allow read: if isAdmin() || resource.data.published == true;
+      allow create: if isAdmin() && validAppPayload(request.resource.data);
+      allow delete: if isAdmin();
+
+      // Admins can update any field; public visitors may only atomically increment downloadCount by +1 on published apps.
+      allow update: if (isAdmin() && validAppPayload(request.resource.data))
+        || (
+          resource.data.published == true
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['downloadCount'])
+          && request.resource.data.downloadCount is int
+          && request.resource.data.downloadCount == resource.data.downloadCount + 1
+        );
+    }
+
+    // Private GitHub repository & build/release metadata: strictly admin-only.
+    match /appGitHub/{appId} {
+      allow read, write: if isAdmin();
+    }
+
+    // Download events log for admin statistics: public can log a validated event for a published app; only admins read.
+    match /downloadEvents/{eventId} {
+      allow read, delete: if isAdmin();
+      allow create: if request.resource.data.keys().hasOnly(['appId', 'appName', 'version', 'timestamp'])
+        && request.resource.data.appId is string
+        && request.resource.data.appName is string
+        && request.resource.data.version is string
+        && request.resource.data.timestamp is timestamp
+        && exists(/databases/$(database)/documents/apps/$(request.resource.data.appId))
+        && get(/databases/$(database)/documents/apps/$(request.resource.data.appId)).data.published == true;
+      allow update: if false;
+    }
+
+    // Contact form submissions: public can submit validated message; only admins can read, update status, or delete.
+    match /contactMessages/{messageId} {
+      allow read, update, delete: if isAdmin();
+      allow create: if request.resource.data.keys().hasOnly(['name', 'email', 'subject', 'message', 'status', 'createdAt'])
+        && request.resource.data.name is string
+        && request.resource.data.name.size() >= 2
+        && request.resource.data.name.size() <= 100
+        && request.resource.data.email is string
+        && request.resource.data.email.matches('^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$')
+        && request.resource.data.email.size() <= 150
+        && request.resource.data.subject is string
+        && request.resource.data.subject.size() >= 3
+        && request.resource.data.subject.size() <= 200
+        && request.resource.data.message is string
+        && request.resource.data.message.size() >= 10
+        && request.resource.data.message.size() <= 3000
+        && request.resource.data.status == 'new'
+        && request.resource.data.createdAt is timestamp;
+    }
+  }
+}
