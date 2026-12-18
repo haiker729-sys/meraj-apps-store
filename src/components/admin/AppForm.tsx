@@ -6,6 +6,7 @@ import {
   FileArchive,
   GitBranch,
   ImagePlus,
+  Info,
   Link2,
   Loader2,
   Lock,
@@ -22,6 +23,7 @@ import {
   MAX_SCREENSHOT_SIZE_BYTES,
   MIN_ANDROID_VERSIONS,
 } from '../../config/constants';
+import { getFirebaseProjectSummary } from '../../config/firebase';
 import { useToast } from '../../context/ToastContext';
 import { checkSlugExists, saveAppRecord } from '../../services/appsService';
 import {
@@ -30,6 +32,7 @@ import {
   saveAppGitHubMetadata,
 } from '../../services/githubService';
 import {
+  checkStorageAvailable,
   deleteStorageAsset,
   uploadAppApk,
   uploadAppIcon,
@@ -51,6 +54,7 @@ import {
   sanitizeHttpsUrl,
   slugify,
 } from '../../utils/formatters';
+import { compressImageToDataUrl, estimateDataUrlBytes } from '../../utils/imageOptimizer';
 
 interface AppFormProps {
   existingApp?: AppRecord | null;
@@ -62,10 +66,15 @@ interface PendingScreenshot {
   previewUrl: string;
 }
 
+const MAX_INLINE_DOC_IMAGE_BYTES = 700 * 1024;
+
 export function AppForm({ existingApp = null }: AppFormProps) {
   const isEditing = Boolean(existingApp);
   const navigate = useNavigate();
   const { showToast } = useToast();
+  const { projectId } = getFirebaseProjectSummary();
+
+  const [storageAvailable, setStorageAvailable] = useState<boolean | null>(null);
 
   const [name, setName] = useState(existingApp?.name || '');
   const [slug, setSlug] = useState(existingApp?.slug || '');
@@ -101,6 +110,7 @@ export function AppForm({ existingApp = null }: AppFormProps) {
   );
   const [removedScreenshotPaths, setRemovedScreenshotPaths] = useState<string[]>([]);
   const [pendingScreenshots, setPendingScreenshots] = useState<PendingScreenshot[]>([]);
+  const [screenshotUrlInput, setScreenshotUrlInput] = useState('');
 
   // APK & Download link state
   const [apkMode, setApkMode] = useState<'upload' | 'link'>(
@@ -129,6 +139,21 @@ export function AppForm({ existingApp = null }: AppFormProps) {
     label: '',
   });
   const [formError, setFormError] = useState<string | null>(null);
+
+  // Check whether Firebase Storage bucket is active
+  useEffect(() => {
+    let active = true;
+    checkStorageAvailable().then((available) => {
+      if (!active) return;
+      setStorageAvailable(available);
+      if (!available && !isEditing && !pendingApkFile) {
+        setApkMode('link');
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [isEditing, pendingApkFile]);
 
   // Load admin-only GitHub metadata when editing
   useEffect(() => {
@@ -185,6 +210,16 @@ export function AppForm({ existingApp = null }: AppFormProps) {
     setIconPreview(URL.createObjectURL(file));
   };
 
+  const handleIconUrlInput = (val: string) => {
+    if (iconPreview && iconPreview.startsWith('blob:')) {
+      URL.revokeObjectURL(iconPreview);
+    }
+    setPendingIconFile(null);
+    setIconUrl(val);
+    setIconPath('');
+    setIconPreview(val);
+  };
+
   const handleScreenshotsSelect = (e: ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files || []);
     if (files.length === 0) return;
@@ -215,6 +250,27 @@ export function AppForm({ existingApp = null }: AppFormProps) {
     }
     setPendingScreenshots((prev) => [...prev, ...accepted]);
     e.target.value = '';
+  };
+
+  const handleAddScreenshotUrl = () => {
+    const safeUrl = sanitizeHttpsUrl(screenshotUrlInput);
+    if (!safeUrl) {
+      showToast({
+        type: 'error',
+        title: 'Invalid Screenshot URL',
+        description: 'Enter a valid https:// image URL.',
+      });
+      return;
+    }
+    if (existingScreenshots.length + pendingScreenshots.length >= MAX_SCREENSHOT_COUNT) {
+      showToast({
+        type: 'warning',
+        title: `Maximum ${MAX_SCREENSHOT_COUNT} Screenshots`,
+      });
+      return;
+    }
+    setExistingScreenshots((prev) => [...prev, { url: safeUrl }]);
+    setScreenshotUrlInput('');
   };
 
   const removeExistingScreenshot = (index: number) => {
@@ -282,6 +338,33 @@ export function AppForm({ existingApp = null }: AppFormProps) {
       setFormError('Privacy Policy Link must start with https://');
       return;
     }
+    if (
+      !pendingIconFile &&
+      iconUrl.trim() &&
+      !iconUrl.startsWith('data:image/') &&
+      !sanitizeHttpsUrl(iconUrl)
+    ) {
+      setFormError('App Logo URL must start with https://');
+      return;
+    }
+
+    // Check Storage availability fresh if an upload is needed
+    const needsStorageForApk = apkMode === 'upload' && Boolean(pendingApkFile);
+    let canUseStorage = storageAvailable === true;
+    if (
+      storageAvailable === null &&
+      (pendingIconFile || pendingScreenshots.length > 0 || needsStorageForApk)
+    ) {
+      canUseStorage = await checkStorageAvailable();
+      setStorageAvailable(canUseStorage);
+    }
+
+    if (needsStorageForApk && !canUseStorage) {
+      setFormError(
+        `Firebase Storage is not set up on "${projectId || 'this project'}" yet, so direct APK file upload cannot run. Either enable Firebase Storage in Firebase Console → Storage ("Get Started") and deploy storage.rules, OR switch Section 3 to "HTTPS Download Link" and paste an HTTPS APK release link.`
+      );
+      return;
+    }
 
     // Validate APK requirement when publishing or using link mode
     let resolvedApkUrl = apkUrl.trim();
@@ -291,11 +374,15 @@ export function AppForm({ existingApp = null }: AppFormProps) {
         return;
       }
       if (published && !resolvedApkUrl) {
-        setFormError('Provide a valid APK file or HTTPS download URL before publishing.');
+        setFormError(
+          'Provide a valid HTTPS APK download URL (or uncheck "Publish to Store" to save as Draft).'
+        );
         return;
       }
     } else if (published && !pendingApkFile && !sanitizeDownloadUrl(resolvedApkUrl)) {
-      setFormError('Upload a valid .apk file (or save as Draft first) before publishing.');
+      setFormError(
+        'Upload a valid .apk file, switch to "HTTPS Download Link", or uncheck "Publish to Store" to save as Draft.'
+      );
       return;
     }
 
@@ -317,43 +404,89 @@ export function AppForm({ existingApp = null }: AppFormProps) {
         }
       }
 
-      // 1. Upload Icon if new icon selected
-      let finalIconUrl = iconUrl;
+      let usedInlineFallback = false;
+
+      // 1. Upload or inline-optimize Icon
+      let finalIconUrl = iconUrl.trim();
       let finalIconPath = iconPath;
       const oldIconToDelete = pendingIconFile && iconPath ? iconPath : null;
 
       if (pendingIconFile) {
-        setProgress({ phase: 'uploading-icon', percent: 0, label: 'Uploading App Logo...' });
-        const uploadedIcon = await uploadAppIcon(normalizedSlug, pendingIconFile, (pct) => {
+        if (canUseStorage) {
+          try {
+            setProgress({ phase: 'uploading-icon', percent: 0, label: 'Uploading App Logo...' });
+            const uploadedIcon = await uploadAppIcon(normalizedSlug, pendingIconFile, (pct) => {
+              setProgress({
+                phase: 'uploading-icon',
+                percent: pct,
+                label: `Uploading App Logo (${pct}%)...`,
+              });
+            });
+            finalIconUrl = uploadedIcon.url;
+            finalIconPath = uploadedIcon.path;
+          } catch {
+            // Fall back to inline compressed icon if Storage bucket isn't active
+            finalIconUrl = await compressImageToDataUrl(pendingIconFile, 192, 0.85);
+            finalIconPath = '';
+            usedInlineFallback = true;
+          }
+        } else {
           setProgress({
             phase: 'uploading-icon',
-            percent: pct,
-            label: `Uploading App Logo (${pct}%)...`,
+            percent: 45,
+            label: 'Optimizing App Logo for Firestore...',
           });
-        });
-        finalIconUrl = uploadedIcon.url;
-        finalIconPath = uploadedIcon.path;
+          finalIconUrl = await compressImageToDataUrl(pendingIconFile, 192, 0.85);
+          finalIconPath = '';
+          usedInlineFallback = true;
+        }
       }
 
-      // 2. Upload new Screenshots
+      // 2. Upload or inline-optimize Screenshots
       const finalScreenshots: AppScreenshot[] = [...existingScreenshots];
+      let inlineBytesTotal =
+        estimateDataUrlBytes(finalIconUrl) +
+        finalScreenshots.reduce((acc, s) => acc + estimateDataUrlBytes(s.url), 0);
+
       if (pendingScreenshots.length > 0) {
         for (let i = 0; i < pendingScreenshots.length; i += 1) {
           const shot = pendingScreenshots[i];
+          if (canUseStorage) {
+            try {
+              setProgress({
+                phase: 'uploading-screenshots',
+                percent: Math.round((i / pendingScreenshots.length) * 100),
+                label: `Uploading screenshot ${i + 1} of ${pendingScreenshots.length}...`,
+              });
+              const uploadedShot = await uploadAppScreenshot(normalizedSlug, shot.file, (pct) => {
+                const totalPct = Math.round(((i + pct / 100) / pendingScreenshots.length) * 100);
+                setProgress({
+                  phase: 'uploading-screenshots',
+                  percent: totalPct,
+                  label: `Uploading screenshot ${i + 1} of ${pendingScreenshots.length} (${pct}%)...`,
+                });
+              });
+              finalScreenshots.push(uploadedShot);
+              continue;
+            } catch {
+              // Fall through to inline compression
+            }
+          }
+
           setProgress({
             phase: 'uploading-screenshots',
-            percent: Math.round((i / pendingScreenshots.length) * 100),
-            label: `Uploading screenshot ${i + 1} of ${pendingScreenshots.length}...`,
+            percent: Math.round(((i + 0.5) / pendingScreenshots.length) * 100),
+            label: `Optimizing screenshot ${i + 1} of ${pendingScreenshots.length}...`,
           });
-          const uploadedShot = await uploadAppScreenshot(normalizedSlug, shot.file, (pct) => {
-            const totalPct = Math.round(((i + pct / 100) / pendingScreenshots.length) * 100);
-            setProgress({
-              phase: 'uploading-screenshots',
-              percent: totalPct,
-              label: `Uploading screenshot ${i + 1} of ${pendingScreenshots.length} (${pct}%)...`,
-            });
-          });
-          finalScreenshots.push(uploadedShot);
+          const optimizedUrl = await compressImageToDataUrl(shot.file, 720, 0.76);
+          inlineBytesTotal += estimateDataUrlBytes(optimizedUrl);
+          if (inlineBytesTotal > MAX_INLINE_DOC_IMAGE_BYTES) {
+            throw new Error(
+              'Combined inline screenshots exceed Firestore document size safety limit (~700 KB). Reduce screenshot count, paste HTTPS screenshot URLs, or enable Firebase Storage.'
+            );
+          }
+          finalScreenshots.push({ url: optimizedUrl });
+          usedInlineFallback = true;
         }
       }
 
@@ -435,12 +568,14 @@ export function AppForm({ existingApp = null }: AppFormProps) {
         await deleteAppGitHubMetadata(normalizedSlug).catch(() => undefined);
       }
 
-      // 6. Safely clean up replaced/removed Storage assets after Firestore write succeeded
-      await Promise.all([
-        oldIconToDelete ? deleteStorageAsset(oldIconToDelete).catch(() => undefined) : null,
-        oldApkToDelete ? deleteStorageAsset(oldApkToDelete).catch(() => undefined) : null,
-        ...removedScreenshotPaths.map((p) => deleteStorageAsset(p).catch(() => undefined)),
-      ]);
+      // 6. Safely clean up replaced/removed Storage assets if Storage is active
+      if (canUseStorage) {
+        await Promise.all([
+          oldIconToDelete ? deleteStorageAsset(oldIconToDelete).catch(() => undefined) : null,
+          oldApkToDelete ? deleteStorageAsset(oldApkToDelete).catch(() => undefined) : null,
+          ...removedScreenshotPaths.map((p) => deleteStorageAsset(p).catch(() => undefined)),
+        ]);
+      }
 
       setIconUrl(finalIconUrl);
       setIconPath(finalIconPath);
@@ -449,7 +584,9 @@ export function AppForm({ existingApp = null }: AppFormProps) {
       showToast({
         type: 'success',
         title: isEditing ? 'Application Updated' : 'Application Created',
-        description: `${name} v${version} saved successfully.`,
+        description: usedInlineFallback
+          ? `${name} v${version} saved (images optimized inline in Firestore).`
+          : `${name} v${version} saved successfully.`,
       });
       navigate('/admin/apps');
     } catch (err) {
@@ -464,6 +601,22 @@ export function AppForm({ existingApp = null }: AppFormProps) {
 
   return (
     <form onSubmit={handleSubmit} className="space-y-6">
+      {storageAvailable === false && (
+        <div className="flex items-start gap-2.5 rounded-2xl border border-amber-500/30 bg-amber-500/10 p-4 text-xs text-amber-800 dark:text-amber-200">
+          <Info className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
+          <div className="space-y-1">
+            <p className="font-semibold">
+              Firebase Storage is not initialized on <code>{projectId || 'this project'}</code> yet — Free Spark Mode Active
+            </p>
+            <p>
+              App Logo &amp; Screenshots you upload are automatically optimized and saved directly in
+              Firestore, and you can publish apps using the <strong>HTTPS Download Link</strong>{' '}
+              mode for APKs (or enable Storage in Firebase Console → Storage → Get Started anytime).
+            </p>
+          </div>
+        </div>
+      )}
+
       {formError && (
         <div className="flex items-start gap-2.5 rounded-2xl border border-rose-500/30 bg-rose-500/10 p-4 text-sm text-rose-700 dark:text-rose-200">
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
@@ -701,6 +854,21 @@ export function AppForm({ existingApp = null }: AppFormProps) {
 
         {apkMode === 'upload' ? (
           <div className="mt-4 space-y-3">
+            {storageAvailable === false && (
+              <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-200">
+                Direct APK uploads require Firebase Storage to be enabled first (Firebase Console →
+                Storage → Get Started). Without Storage enabled, switch to{' '}
+                <button
+                  type="button"
+                  onClick={() => setApkMode('link')}
+                  className="font-bold underline"
+                >
+                  HTTPS Download Link
+                </button>{' '}
+                to paste a GitHub Release or CDN download URL.
+              </div>
+            )}
+
             <label className="flex cursor-pointer flex-col items-center justify-center rounded-2xl border-2 border-dashed border-slate-300 bg-slate-50 px-6 py-7 text-center transition hover:border-blue-500 dark:border-sky-500/30 dark:bg-[#081327] dark:hover:border-sky-400">
               <FileArchive className="h-8 w-8 text-blue-600 dark:text-sky-400" />
               <span className="mt-2 text-sm font-semibold text-slate-900 dark:text-white">
@@ -747,31 +915,38 @@ export function AppForm({ existingApp = null }: AppFormProps) {
             )}
           </div>
         ) : (
-          <div className="mt-4 grid gap-4 sm:grid-cols-3">
-            <div className="sm:col-span-2">
-              <label className="mb-1 block text-xs font-semibold text-slate-700 dark:text-slate-200">
-                Authorized APK Download URL (HTTPS)
-              </label>
-              <input
-                type="url"
-                value={apkUrl}
-                onChange={(e) => setApkUrl(e.target.value)}
-                placeholder="https://firebasestorage.googleapis.com/..."
-                className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm text-slate-900 focus:border-blue-500 focus:bg-white focus:outline-none dark:border-sky-500/20 dark:bg-[#081327] dark:text-white"
-              />
+          <div className="mt-4 space-y-3">
+            <div className="grid gap-4 sm:grid-cols-3">
+              <div className="sm:col-span-2">
+                <label className="mb-1 block text-xs font-semibold text-slate-700 dark:text-slate-200">
+                  Authorized APK Download URL (HTTPS)
+                </label>
+                <input
+                  type="url"
+                  value={apkUrl}
+                  onChange={(e) => setApkUrl(e.target.value)}
+                  placeholder="https://github.com/user/releases/download/v1.0.0/app-release.apk"
+                  className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm text-slate-900 focus:border-blue-500 focus:bg-white focus:outline-none dark:border-sky-500/20 dark:bg-[#081327] dark:text-white"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-slate-700 dark:text-slate-200">
+                  App Size Label (e.g. 14.5 MB)
+                </label>
+                <input
+                  type="text"
+                  value={sizeFormatted}
+                  onChange={(e) => setSizeFormatted(e.target.value)}
+                  placeholder="14.5 MB"
+                  className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm text-slate-900 focus:border-blue-500 focus:bg-white focus:outline-none dark:border-sky-500/20 dark:bg-[#081327] dark:text-white"
+                />
+              </div>
             </div>
-            <div>
-              <label className="mb-1 block text-xs font-semibold text-slate-700 dark:text-slate-200">
-                App Size Label (e.g. 14.5 MB)
-              </label>
-              <input
-                type="text"
-                value={sizeFormatted}
-                onChange={(e) => setSizeFormatted(e.target.value)}
-                placeholder="14.5 MB"
-                className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm text-slate-900 focus:border-blue-500 focus:bg-white focus:outline-none dark:border-sky-500/20 dark:bg-[#081327] dark:text-white"
-              />
-            </div>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+              Tip: You can host APK files on a public release CDN / GitHub Releases / Cloudflare R2
+              and paste the direct <code>https://...apk</code> link here. Saving as Draft works even
+              before adding an APK URL.
+            </p>
           </div>
         )}
       </section>
@@ -783,8 +958,8 @@ export function AppForm({ existingApp = null }: AppFormProps) {
         </h2>
 
         <div className="mt-4 grid gap-6 md:grid-cols-12">
-          <div className="md:col-span-4">
-            <p className="mb-2 text-xs font-semibold text-slate-700 dark:text-slate-200">
+          <div className="space-y-2.5 md:col-span-5">
+            <p className="text-xs font-semibold text-slate-700 dark:text-slate-200">
               App Logo (PNG / JPEG / WebP, max 5 MB)
             </p>
             <div className="flex items-center gap-4">
@@ -811,16 +986,25 @@ export function AppForm({ existingApp = null }: AppFormProps) {
                 />
               </label>
             </div>
+            <div>
+              <input
+                type="url"
+                value={iconUrl.startsWith('data:') ? '' : iconUrl}
+                onChange={(e) => handleIconUrlInput(e.target.value)}
+                placeholder="Or paste Logo HTTPS URL (https://...)"
+                className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-900 focus:border-blue-500 focus:bg-white focus:outline-none dark:border-sky-500/20 dark:bg-[#081327] dark:text-white"
+              />
+            </div>
           </div>
 
-          <div className="md:col-span-8">
-            <div className="mb-2 flex items-center justify-between">
+          <div className="space-y-3 md:col-span-7">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <p className="text-xs font-semibold text-slate-700 dark:text-slate-200">
                 Screenshots ({existingScreenshots.length + pendingScreenshots.length}/
                 {MAX_SCREENSHOT_COUNT})
               </p>
               <label className="cursor-pointer rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-blue-600 transition hover:bg-slate-100 dark:border-sky-500/25 dark:bg-[#081327] dark:text-sky-300">
-                + Add Screenshots
+                + Upload Screenshots
                 <input
                   type="file"
                   multiple
@@ -831,16 +1015,32 @@ export function AppForm({ existingApp = null }: AppFormProps) {
               </label>
             </div>
 
+            <div className="flex gap-2">
+              <input
+                type="url"
+                value={screenshotUrlInput}
+                onChange={(e) => setScreenshotUrlInput(e.target.value)}
+                placeholder="Or paste Screenshot HTTPS URL (https://...)"
+                className="flex-1 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-900 focus:border-blue-500 focus:bg-white focus:outline-none dark:border-sky-500/20 dark:bg-[#081327] dark:text-white"
+              />
+              <button
+                type="button"
+                onClick={handleAddScreenshotUrl}
+                className="rounded-xl border border-slate-200 bg-slate-100 px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-200 dark:border-sky-500/25 dark:bg-[#081327] dark:text-sky-300"
+              >
+                Add URL
+              </button>
+            </div>
+
             {existingScreenshots.length === 0 && pendingScreenshots.length === 0 ? (
               <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50 p-5 text-center text-xs text-slate-500 dark:border-sky-500/20 dark:bg-[#081327] dark:text-slate-400">
-                No screenshots added yet. Upload mobile screenshots to showcase on the App Details
-                page.
+                No screenshots added yet. Upload mobile screenshots or paste HTTPS image URLs.
               </div>
             ) : (
               <div className="flex flex-wrap gap-3">
                 {existingScreenshots.map((shot, idx) => (
                   <div
-                    key={`${shot.url}-${idx}`}
+                    key={`${shot.url.slice(0, 32)}-${idx}`}
                     className="group relative h-32 w-20 overflow-hidden rounded-xl border border-slate-200 dark:border-sky-500/20"
                   >
                     <img

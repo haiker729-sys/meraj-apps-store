@@ -46,7 +46,7 @@ export function applySeoMetadata(config: SeoConfig): () => void {
   upsertMeta('property', 'og:type', config.type === 'SoftwareApplication' ? 'article' : 'website');
   upsertMeta('name', 'robots', config.noIndex ? 'noindex, nofollow' : 'index, follow');
 
-  if (config.image) {
+  if (config.image && config.image.startsWith('http')) {
     upsertMeta('property', 'og:image', config.image);
   }
   upsertCanonical(canonicalUrl);

@@ -5,12 +5,67 @@ import {
   uploadBytesResumable,
   type UploadMetadata,
 } from 'firebase/storage';
-import { storage } from '../config/firebase';
+import {
+  getFirebaseProjectSummary,
+  storage,
+  useFirebaseEmulators,
+} from '../config/firebase';
 import { slugify } from '../utils/formatters';
 
 export interface UploadedFileResult {
   url: string;
   path: string;
+}
+
+let cachedStorageAvailability: boolean | null = null;
+
+/**
+ * Checks quickly whether Firebase Storage bucket exists on the configured project.
+ * A 404 from firebasestorage.googleapis.com indicates Storage has not been initialized
+ * ("Get Started" in Firebase Console) yet.
+ */
+export async function checkStorageAvailable(forceRefresh = false): Promise<boolean> {
+  if (!storage) return false;
+  if (useFirebaseEmulators) return true;
+  if (!forceRefresh && cachedStorageAvailability !== null) {
+    return cachedStorageAvailability;
+  }
+
+  const { storageBucket } = getFirebaseProjectSummary();
+  if (!storageBucket) return false;
+
+  try {
+    const res = await fetch(
+      `https://firebasestorage.googleapis.com/v0/b/${encodeURIComponent(storageBucket)}/o`,
+      { method: 'GET' }
+    );
+    const available = res.status !== 404;
+    cachedStorageAvailability = available;
+    return available;
+  } catch {
+    return true;
+  }
+}
+
+export function mapStorageError(err: unknown): string {
+  const code = (err as { code?: string })?.code || '';
+  const msg = (err as { message?: string })?.message || '';
+
+  if (
+    code === 'storage/bucket-not-found' ||
+    code === 'storage/project-not-found' ||
+    code === 'storage/unknown' ||
+    msg.includes('404')
+  ) {
+    return 'Firebase Storage is not set up on this Firebase project yet. Enable Storage in Firebase Console → Storage ("Get Started") and deploy storage.rules, or use the HTTPS Download Link option for your APK.';
+  }
+  if (code === 'storage/unauthorized') {
+    return 'Storage upload denied by Firebase Storage Rules. Ensure your admin UID is in Firestore "admins/{uid}" and storage.rules are deployed.';
+  }
+  if (code === 'storage/canceled') {
+    return 'Upload was canceled.';
+  }
+  return msg || 'File upload failed.';
 }
 
 function sanitizeStorageFileName(originalName: string, fallbackExt: string): string {
@@ -45,14 +100,14 @@ function uploadWithProgress(
         }
       },
       (error) => {
-        reject(error);
+        reject(new Error(mapStorageError(error)));
       },
       async () => {
         try {
           const url = await getDownloadURL(task.snapshot.ref);
           resolve({ url, path });
         } catch (err) {
-          reject(err);
+          reject(new Error(mapStorageError(err)));
         }
       }
     );

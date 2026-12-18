@@ -88,7 +88,7 @@ export function AppDetailsPage() {
       softwareVersion: app.version,
       fileSize: app.sizeFormatted,
       description: app.shortDescription,
-      image: app.iconUrl || undefined,
+      image: app.iconUrl?.startsWith('https://') ? app.iconUrl : undefined,
       url: `${SITE_URL}/apps/${app.slug}`,
       author: {
         '@type': 'Organization',

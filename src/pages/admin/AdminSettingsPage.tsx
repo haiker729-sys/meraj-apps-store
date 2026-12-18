@@ -1,12 +1,21 @@
+import { useEffect, useState } from 'react';
 import { CheckCircle2, Lock, ShieldCheck, Server } from 'lucide-react';
 import { MAX_APK_SIZE_MB } from '../../config/constants';
 import { getFirebaseProjectSummary } from '../../config/firebase';
 import { useAuth } from '../../context/AuthContext';
+import { checkStorageAvailable } from '../../services/storageService';
 import { SeoHead } from '../../components/SeoHead';
 
 export function AdminSettingsPage() {
   const { user } = useAuth();
   const summary = getFirebaseProjectSummary();
+  const [storageReady, setStorageReady] = useState<boolean | null>(null);
+
+  useEffect(() => {
+    checkStorageAvailable(true)
+      .then(setStorageReady)
+      .catch(() => setStorageReady(false));
+  }, []);
 
   return (
     <>
@@ -45,6 +54,24 @@ export function AdminSettingsPage() {
                 <dt className="text-slate-500 dark:text-slate-400">Storage Bucket</dt>
                 <dd className="font-mono text-slate-700 dark:text-slate-300">
                   {summary.storageBucket || 'Not set'}
+                </dd>
+              </div>
+              <div className="flex justify-between">
+                <dt className="text-slate-500 dark:text-slate-400">Storage Status</dt>
+                <dd
+                  className={`font-semibold ${
+                    storageReady === true
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : storageReady === false
+                        ? 'text-amber-600 dark:text-amber-300'
+                        : 'text-slate-500'
+                  }`}
+                >
+                  {storageReady === null
+                    ? 'Checking...'
+                    : storageReady
+                      ? 'Active'
+                      : 'Not setup (Inline images + HTTPS APK mode active)'}
                 </dd>
               </div>
               <div className="flex justify-between">
